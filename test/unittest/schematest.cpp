@@ -111,6 +111,122 @@ TEST(SchemaValidator, Hasher) {
     TEST_HASHER("{}", "\"\"", false);
 }
 
+// A reusable Hasher must not carry text or object state from one document
+// into the next.  A truncated UTF-8 document fails to parse, but the SAX
+// events already delivered (StartObject, Key, complete values ...) stay on
+// the Hasher's internal stack.  Without an explicit reset the following
+// document is hashed over that leftover state, so a field can be attributed
+// to the previous, failed document and a modified payload can end up with a
+// signature it should never have.
+TEST(SchemaValidator, HasherResetAfterTruncatedUtf8) {
+    typedef internal::Hasher<UTF8<>, CrtAllocator> SignatureHasher;
+
+    // A well-formed reference document and its hash in a clean process.
+    const char goodDocument[] = "{\"user\":\"alice\",\"role\":\"admin\"}";
+    uint64_t referenceHash;
+    {
+        SignatureHasher hasher;
+        Reader reader;
+        StringStream stream(goodDocument);
+        ASSERT_TRUE(reader.Parse(stream, hasher));
+        ASSERT_TRUE(hasher.IsValid());
+        referenceHash = hasher.GetHashCode();
+    }
+
+    // Truncated multi-byte UTF-8 sequence inside a string value: the lead
+    // byte 0xC3 is not followed by a continuation byte.  The already parsed
+    // key/value hashes remain on the reusable Hasher's stack.
+    const char truncatedDocument[] = "{\"user\":\"alice\",\"role\":\"\xC3";
+
+    Reader reader;
+    SignatureHasher hasher;
+    {
+        StringStream stream(truncatedDocument);
+        EXPECT_FALSE(reader.Parse(stream, hasher));
+        EXPECT_FALSE(hasher.IsValid());
+    }
+
+    // The failed document's state is still present before Reset().
+    EXPECT_FALSE(hasher.IsValid());
+
+    // Resetting makes the hasher behave like a freshly constructed one.
+    hasher.Reset();
+    {
+        StringStream stream(goodDocument);
+        ASSERT_TRUE(reader.Parse(stream, hasher));
+        ASSERT_TRUE(hasher.IsValid());
+        EXPECT_EQ(referenceHash, hasher.GetHashCode());
+    }
+
+    // A second consecutive document after another failure must be isolated
+    // as well: no text or object frame may be borrowed across documents.
+    {
+        StringStream stream(truncatedDocument);
+        EXPECT_FALSE(reader.Parse(stream, hasher));
+        EXPECT_FALSE(hasher.IsValid());
+    }
+    hasher.Reset();
+    {
+        const char anotherDocument[] = "[1, 2, 3]";
+        uint64_t cleanHash;
+        {
+            SignatureHasher freshHasher;
+            Reader freshReader;
+            StringStream freshStream(anotherDocument);
+            ASSERT_TRUE(freshReader.Parse(freshStream, freshHasher));
+            cleanHash = freshHasher.GetHashCode();
+        }
+        StringStream stream(anotherDocument);
+        ASSERT_TRUE(reader.Parse(stream, hasher));
+        ASSERT_TRUE(hasher.IsValid());
+        EXPECT_EQ(cleanHash, hasher.GetHashCode());
+    }
+}
+
+// Without Reset(), a complete document hashed after a failed one is computed
+// over a non-empty stack and therefore cannot produce the same hash as the
+// same document in a clean process.  This test pins the vulnerable behavior
+// as a contrast, documenting why Reset() is mandatory between documents.
+TEST(SchemaValidator, HasherIsolationWithoutReset) {
+    typedef internal::Hasher<UTF8<>, CrtAllocator> SignatureHasher;
+
+    const char truncatedDocument[] = "{\"k\":1,\"j\":\"\xC3";
+    const char nextDocument[] = "[1, 2, 3]";
+
+    uint64_t cleanHash;
+    {
+        SignatureHasher hasher;
+        Reader reader;
+        StringStream stream(nextDocument);
+        ASSERT_TRUE(reader.Parse(stream, hasher));
+        ASSERT_TRUE(hasher.IsValid());
+        cleanHash = hasher.GetHashCode();
+    }
+
+    Reader reader;
+    SignatureHasher pollutedHasher;
+    {
+        StringStream stream(truncatedDocument);
+        EXPECT_FALSE(reader.Parse(stream, pollutedHasher));
+    }
+    {
+        StringStream stream(nextDocument);
+        EXPECT_TRUE(reader.Parse(stream, pollutedHasher));
+        // Leftover hashes from the failed document make the state invalid,
+        // so a gateway must never accept this as a signature.
+        EXPECT_FALSE(pollutedHasher.IsValid());
+    }
+
+    // After resetting, the identical document yields the clean hash.
+    pollutedHasher.Reset();
+    {
+        StringStream stream(nextDocument);
+        ASSERT_TRUE(reader.Parse(stream, pollutedHasher));
+        ASSERT_TRUE(pollutedHasher.IsValid());
+        EXPECT_EQ(cleanHash, pollutedHasher.GetHashCode());
+    }
+}
+
 // Test cases following http://spacetelescope.github.io/understanding-json-schema
 
 #define VALIDATE(schema, json, expected) \

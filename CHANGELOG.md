@@ -4,6 +4,9 @@ This project adheres to [Semantic Versioning](http://semver.org/).
 
 ## [Unreleased]
 
+### Added
+* Add `internal::Hasher::Reset()` so a reusable hasher (e.g. the hashing handler of a batch JSON signature gateway) can discard all accumulated text/object state between documents. Previously a failed or truncated UTF-8 document left the hashes already delivered for it on the internal stack, so the following document was hashed over that leftover state and field names could be attributed to the previous document, allowing tampered payloads to obtain a valid-looking signature.
+
 ## 1.1.0 - 2016-08-25
 
 ### Added

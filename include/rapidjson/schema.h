@@ -333,6 +333,23 @@ public:
 
     Hasher(Allocator* allocator = 0, size_t stackCapacity = kDefaultSize) : stack_(allocator, stackCapacity) {}
 
+    //! Reset the internal hashing state.
+    /*! A Hasher accumulates every parsed value on an internal stack and only
+        reports a usable hash code once the stack contains exactly the hash of
+        one complete root value (see IsValid()).  When the same Hasher is
+        reused for several JSON documents -- for example a long-lived hasher in
+        a batch signature/verification gateway -- a failed or truncated
+        document leaves the hashes already delivered for it on the stack.  The
+        next document would then be hashed on top of that leftover state, so a
+        field name or value could be attributed to the previous document and a
+        tampered payload could end up with a valid-looking signature.
+
+        Reset() discards all accumulated state, making the Hasher equivalent
+        to a freshly constructed one for the next document.  Call it before
+        parsing every document, including after a parse failure.
+    */
+    void Reset() { stack_.Clear(); }
+
     bool Null() { return WriteType(kNullType); }
     bool Bool(bool b) { return WriteType(b ? kTrueType : kFalseType); }
     bool Int(int i) { Number n; n.u.i = i; n.d = static_cast<double>(i); return WriteNumber(n); }
