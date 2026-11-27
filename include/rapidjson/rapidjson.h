@@ -717,6 +717,35 @@ RAPIDJSON_NAMESPACE_END
 #endif
 
 ///////////////////////////////////////////////////////////////////////////////
+// Exceptions
+
+/*! \ingroup RAPIDJSON_CONFIG
+    \brief User-defined macro to force-enable (1) or disable (0) the use of
+           C++ exception handling inside RapidJSON.
+
+    By default exception handling is enabled whenever the compiler standard
+    library indicates support for it (\c __cpp_exceptions / \c _CPPUNWIND /
+    \c __EXCEPTIONS).
+*/
+#ifndef RAPIDJSON_HAS_EXCEPTIONS
+#if defined(__cpp_exceptions) || defined(__EXCEPTIONS) || defined(_CPPUNWIND)
+#define RAPIDJSON_HAS_EXCEPTIONS 1
+#else
+#define RAPIDJSON_HAS_EXCEPTIONS 0
+#endif
+#endif
+
+#if RAPIDJSON_HAS_EXCEPTIONS
+#define RAPIDJSON_TRY       try
+#define RAPIDJSON_CATCH(x)  catch(x)
+#define RAPIDJSON_RETHROW   throw
+#else
+#define RAPIDJSON_TRY       if (true)
+#define RAPIDJSON_CATCH(x)  if (false)
+#define RAPIDJSON_RETHROW   ((void)0)
+#endif
+
+///////////////////////////////////////////////////////////////////////////////
 // Type
 
 /*! \namespace rapidjson

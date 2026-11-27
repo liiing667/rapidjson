@@ -15,6 +15,9 @@
 #include "unittest.h"
 #include "rapidjson/document.h"
 #include <algorithm>
+#include <map>
+#include <new>
+#include <set>
 
 #ifdef __clang__
 RAPIDJSON_DIAG_PUSH
@@ -284,6 +287,188 @@ TEST(Value, CopyFrom) {
     TestCopyFrom<Value>();
     TestCopyFrom<GenericValue<UTF8<>, CrtAllocator> >();
 }
+
+#if RAPIDJSON_HAS_EXCEPTIONS
+
+//! Allocator that simulates a tenant allocator failing after a fixed number
+//! of allocations.  Every live block is recorded in a process-wide registry
+//! that outlives individual allocator instances (a value may legitimately
+//! outlive the allocator it was copied with).  This lets the test detect
+//! double frees, foreign frees and leaks even when allocators come and go,
+//! modelling the requirement that two plugin "generations" must not share
+//! object lifetimes.
+class ThrowingAllocator {
+public:
+    static const bool kNeedFree = true;
+
+    explicit ThrowingAllocator(int failsAfter = -1) : id_(NextId()), remaining_(failsAfter) {}
+
+    void* Malloc(size_t size) {
+        if (remaining_ == 0)
+            throw std::bad_alloc();
+        if (remaining_ > 0)
+            --remaining_;
+        void* p = std::malloc(size ? size : 1);
+        if (!p)
+            throw std::bad_alloc();
+        LiveBlocks()[p] = id_;
+        return p;
+    }
+
+    void* Realloc(void* originalPtr, size_t originalSize, size_t newSize) {
+        (void)originalSize;
+        if (remaining_ == 0)
+            throw std::bad_alloc();
+        if (remaining_ > 0)
+            --remaining_;
+        if (originalPtr) {
+            std::map<void*, int>::iterator it = LiveBlocks().find(originalPtr);
+            if (it == LiveBlocks().end()) {
+                std::printf("realloc of foreign or already released block %p\n", originalPtr);
+                ++ForeignReallocs();
+            }
+            else if (it->second != id_) {
+                std::printf("cross-generation realloc of %p (owner %d, actor %d)\n",
+                            originalPtr, it->second, id_);
+                ++ForeignReallocs();
+                LiveBlocks().erase(it);
+            }
+            else {
+                LiveBlocks().erase(it);
+            }
+        }
+        void* p = std::realloc(originalPtr, newSize ? newSize : 1);
+        if (!p)
+            throw std::bad_alloc();
+        LiveBlocks()[p] = id_;
+        return p;
+    }
+
+    static void Free(void* ptr) RAPIDJSON_NOEXCEPT {
+        if (!ptr)
+            return;
+        std::map<void*, int>::iterator it = LiveBlocks().find(ptr);
+        if (it == LiveBlocks().end()) {
+            std::printf("double or foreign free detected for %p\n", ptr);
+            ++ForeignFrees();
+        }
+        else {
+            LiveBlocks().erase(it);
+        }
+        std::free(ptr);
+    }
+
+    static size_t OutstandingBlocks() { return LiveBlocks().size(); }
+
+    static int& ForeignReallocs() { static int n = 0; return n; }
+    static int& ForeignFrees() { static int n = 0; return n; }
+
+    bool operator==(const ThrowingAllocator& rhs) const RAPIDJSON_NOEXCEPT { return this == &rhs; }
+    bool operator!=(const ThrowingAllocator& rhs) const RAPIDJSON_NOEXCEPT { return this != &rhs; }
+
+private:
+    static int NextId() { static int id = 0; return ++id; }
+    static std::map<void*, int>& LiveBlocks() {
+        static std::map<void*, int> blocks;
+        return blocks;
+    }
+
+    int id_;
+    int remaining_;
+};
+
+typedef GenericValue<UTF8<>, ThrowingAllocator> ThrowingValue;
+
+static ThrowingValue MakeThrowingTree(ThrowingAllocator& a) {
+    ThrowingValue root(kObjectType);
+    ThrowingValue arr(kArrayType);
+    for (int i = 0; i < 6; ++i)
+        arr.PushBack(i, a);
+    ThrowingValue nested(kObjectType);
+    nested.AddMember("deep", ThrowingValue("payload", a), a);
+    root.AddMember("arr", arr, a);
+    root.AddMember("obj", nested, a);
+    root.AddMember("s", ThrowingValue("hello", a), a);
+    return root;
+}
+
+TEST(Value, CopyFromFailedCopyKeepsTargetValid) {
+    ThrowingAllocator::ForeignFrees() = 0;
+    ThrowingAllocator::ForeignReallocs() = 0;
+    ThrowingAllocator sourceAllocator;
+    ThrowingValue source = MakeThrowingTree(sourceAllocator);
+
+    // A second, independent allocator "generation" owns the long-lived target.
+    ThrowingAllocator targetAllocator;
+    ThrowingValue target = MakeThrowingTree(targetAllocator);
+    const size_t blocksBefore = ThrowingAllocator::OutstandingBlocks();
+
+    // Force the copy to fail at every possible allocation point.
+    for (int failAt = 0; failAt < 30; ++failAt) {
+        ThrowingAllocator failingAllocator(failAt);
+        bool threw = false;
+        try {
+            target.CopyFrom(source, failingAllocator);
+        }
+        catch (const std::bad_alloc&) {
+            threw = true;
+        }
+
+        if (threw) {
+            // The previous content must remain a valid, readable value: no
+            // cross-generation release and no half-initialized node left.
+            ASSERT_TRUE(target.IsObject());
+            EXPECT_EQ(6u, target["arr"].Size());
+            EXPECT_STREQ("hello", target["s"].GetString());
+
+            // The target must still be reusable by the next request, using a
+            // healthy allocator.
+            ThrowingAllocator recoveryAllocator;
+            target.CopyFrom(source, recoveryAllocator);
+            EXPECT_EQ(6u, target["arr"].Size());
+            EXPECT_STREQ("hello", target["s"].GetString());
+        }
+    }
+
+    // The failed copies must not have leaked any partially built node nor
+    // released any block that was already alive before they ran.
+    EXPECT_EQ(blocksBefore, ThrowingAllocator::OutstandingBlocks());
+    EXPECT_EQ(0, ThrowingAllocator::ForeignFrees());
+    EXPECT_EQ(0, ThrowingAllocator::ForeignReallocs());
+}
+
+TEST(Value, CopyFromFailedCopyReleasesPartialNodes) {
+    ThrowingAllocator::ForeignFrees() = 0;
+    ThrowingAllocator::ForeignReallocs() = 0;
+    ThrowingAllocator sourceAllocator;
+    ThrowingValue source = MakeThrowingTree(sourceAllocator);
+    const size_t sourceBlocks = ThrowingAllocator::OutstandingBlocks();
+
+    // Empty target: on failure only the partially built copy needs rolling
+    // back.  No blocks may leak at any failure point, and a successful copy
+    // must be fully released by the target's destructor.
+    for (int failAt = 0; failAt < 30; ++failAt) {
+        {
+            ThrowingAllocator failingAllocator(failAt);
+            ThrowingValue target(kNullType);
+            try {
+                target.CopyFrom(source, failingAllocator);
+            }
+            catch (const std::bad_alloc&) {
+                // Rolled back to a valid, empty value.
+                EXPECT_TRUE(target.IsNull());
+            }
+        }
+        // The target (and its allocator) are gone here; regardless of whether
+        // the copy succeeded or failed, only the still-live source blocks
+        // remain, proving no partially built node leaked.
+        EXPECT_EQ(sourceBlocks, ThrowingAllocator::OutstandingBlocks());
+    }
+    EXPECT_EQ(0, ThrowingAllocator::ForeignFrees());
+    EXPECT_EQ(0, ThrowingAllocator::ForeignReallocs());
+}
+
+#endif // RAPIDJSON_HAS_EXCEPTIONS
 
 TEST(Value, Swap) {
     Value v1(1234);

@@ -740,6 +740,10 @@ public:
     */
     template <typename SourceAllocator>
     GenericValue(const GenericValue<Encoding,SourceAllocator>& rhs, Allocator& allocator, bool copyConstStrings = false) {
+        // Start as a null value: if a nested allocation throws, the
+        // destructor invoked during stack unwinding sees a valid (empty)
+        // state instead of uninitialized flags.
+        data_.f.flags = kNullFlag;
         switch (rhs.GetType()) {
         case kObjectType:
             DoCopyMembers(rhs, allocator, copyConstStrings);
@@ -748,8 +752,25 @@ public:
                 SizeType count = rhs.data_.a.size;
                 GenericValue* le = reinterpret_cast<GenericValue*>(allocator.Malloc(count * sizeof(GenericValue)));
                 const GenericValue<Encoding,SourceAllocator>* re = rhs.GetElementsPointer();
-                for (SizeType i = 0; i < count; i++)
-                    new (&le[i]) GenericValue(re[i], allocator, copyConstStrings);
+                SizeType constructed = 0;
+                RAPIDJSON_TRY {
+                    for (SizeType i = 0; i < count; i++) {
+                        new (&le[i]) GenericValue(re[i], allocator, copyConstStrings);
+                        ++constructed;
+                    }
+                }
+                RAPIDJSON_CATCH(...) {
+                    // Roll back the elements built so far and release the
+                    // buffer through the same allocator that provided it,
+                    // instead of leaking it or freeing it via a foreign one.
+                    while (constructed > 0)
+                        le[--constructed].~GenericValue();
+                    Allocator::Free(le);
+                    // The enclosing object's destructor runs during unwind;
+                    // keep it null so the released buffer is not freed again.
+                    data_.f.flags = kNullFlag;
+                    RAPIDJSON_RETHROW;
+                }
                 data_.f.flags = kArrayFlag;
                 data_.a.size = data_.a.capacity = count;
                 SetElementsPointer(le);
@@ -977,8 +998,14 @@ public:
     template <typename SourceAllocator>
     GenericValue& CopyFrom(const GenericValue<Encoding, SourceAllocator>& rhs, Allocator& allocator, bool copyConstStrings = false) {
         RAPIDJSON_ASSERT(static_cast<void*>(this) != static_cast<void const*>(&rhs));
-        this->~GenericValue();
-        new (this) GenericValue(rhs, allocator, copyConstStrings);
+        // Construct the deep copy first and only take ownership of it after
+        // the whole copy has succeeded.  If the (possibly untrusted, custom)
+        // allocator fails in the middle of the recursive copy, the target
+        // value must keep its previous, valid state instead of pointing at
+        // half-initialized storage that would release objects belonging to
+        // another allocator/generation on the next request or at destruction.
+        GenericValue copied(rhs, allocator, copyConstStrings);
+        Swap(copied);
         return *this;
     }
 
@@ -2263,6 +2290,19 @@ private:
         }
     }
 
+    // Release member storage obtained from the given allocator during a
+    // failed DoCopyMembers().  The Map object itself must be destroyed first.
+    void FreeMembers(Member* members, Allocator& allocator) {
+        if (members) {
+            GetMap(members)->~Map();
+            if (Allocator::kNeedFree) {
+                Map** map = &GetMap(members);
+                allocator.Free(*map);
+                allocator.Free(map);
+            }
+        }
+    }
+
 #else // !RAPIDJSON_USE_MEMBERSMAP
 
     RAPIDJSON_FORCEINLINE Member* DoAllocMembers(SizeType capacity, Allocator& allocator) {
@@ -2297,6 +2337,12 @@ private:
         for (MemberIterator m = MemberBegin(); m != MemberEnd(); ++m)
             m->~Member();
         Allocator::Free(GetMembersPointer());
+    }
+
+    // Release member storage obtained from the given allocator during a
+    // failed DoCopyMembers().
+    void FreeMembers(Member* members, Allocator& allocator) {
+        allocator.Free(members);
     }
 
 #endif // !RAPIDJSON_USE_MEMBERSMAP
@@ -2387,12 +2433,38 @@ private:
         Map* &map = GetMap(lm);
         MapIterator* mit = GetMapIterators(map);
 #endif
-        for (SizeType i = 0; i < count; i++) {
-            new (&lm[i].name) GenericValue(rm[i].name, allocator, copyConstStrings);
-            new (&lm[i].value) GenericValue(rm[i].value, allocator, copyConstStrings);
+        SizeType constructed = 0;
+        RAPIDJSON_TRY {
+            for (SizeType i = 0; i < count; i++) {
+                new (&lm[i].name) GenericValue(rm[i].name, allocator, copyConstStrings);
+                new (&lm[i].value) GenericValue(rm[i].value, allocator, copyConstStrings);
 #if RAPIDJSON_USE_MEMBERSMAP
-            new (&mit[i]) MapIterator(map->insert(MapPair(lm[i].name.data_, i)));
+                new (&mit[i]) MapIterator(map->insert(MapPair(lm[i].name.data_, i)));
 #endif
+                ++constructed;
+            }
+        }
+        RAPIDJSON_CATCH(...) {
+            // Destroy the members built so far and give the member storage
+            // back to the allocator it came from, so a failed copy cannot
+            // leave half-built nodes behind.
+#if RAPIDJSON_USE_MEMBERSMAP
+            for (SizeType i = 0; i < constructed; i++) {
+                mit[i].~MapIterator();
+            }
+#endif
+            while (constructed > 0) {
+                --constructed;
+                lm[constructed].value.~GenericValue();
+                lm[constructed].name.~GenericValue();
+            }
+            FreeMembers(lm, allocator);
+            // Reset to null so the enclosing object's destructor (run while
+            // the exception unwinds) does not release the storage twice.
+            data_.f.flags = kNullFlag;
+            SetMembersPointer(0);
+            data_.o.size = data_.o.capacity = 0;
+            RAPIDJSON_RETHROW;
         }
         data_.o.size = data_.o.capacity = count;
         SetMembersPointer(lm);
