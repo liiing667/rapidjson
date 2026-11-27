@@ -241,11 +241,11 @@ inline double StrtodFullPrecision(double d, int p, const Ch* decimals, size_t le
     RAPIDJSON_ASSERT(length - decimalPosition <= INT_MAX);
     int dExpAdjust = static_cast<int>(length - decimalPosition);
 
-    RAPIDJSON_ASSERT(exp >= INT_MIN + dExpAdjust);
-    int dExp = exp - dExpAdjust;
-
-    // Make sure length+dExp does not overflow
-    RAPIDJSON_ASSERT(dExp <= INT_MAX - dLen);
+    // Compute the decimal exponent in 64 bits. An extreme (negative) exponent
+    // combined with a long fraction can make exp - dExpAdjust leave the range
+    // of int, and signed integer overflow is undefined behavior. Values that
+    // far out of range are handled by the underflow/overflow checks below.
+    int64_t dExp = static_cast<int64_t>(exp) - dExpAdjust;
 
     // Trim leading zeros
     while (dLen > 0 && *decimals == '0') {
@@ -280,11 +280,16 @@ inline double StrtodFullPrecision(double d, int p, const Ch* decimals, size_t le
     if (dLen + dExp > 309)
         return std::numeric_limits<double>::infinity();
 
-    if (StrtodDiyFp(decimals, dLen, dExp, &result))
+    // After the underflow/overflow checks above, the decimal exponent is
+    // guaranteed to fit into int.
+    RAPIDJSON_ASSERT(dExp >= INT_MIN && dExp <= INT_MAX);
+    int dExpInt = static_cast<int>(dExp);
+
+    if (StrtodDiyFp(decimals, dLen, dExpInt, &result))
         return result;
 
     // Use approximation from StrtodDiyFp and make adjustment with BigInteger comparison
-    return StrtodBigInteger(result, decimals, dLen, dExp);
+    return StrtodBigInteger(result, decimals, dLen, dExpInt);
 }
 
 } // namespace internal

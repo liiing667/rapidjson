@@ -1667,8 +1667,19 @@ private:
                     int maxExp = 308 - expFrac;
                     while (RAPIDJSON_LIKELY(s.Peek() >= '0' && s.Peek() <= '9')) {
                         exp = exp * 10 + static_cast<int>(s.Take() - '0');
-                        if (RAPIDJSON_UNLIKELY(exp > maxExp))
+                        if (RAPIDJSON_UNLIKELY(exp > maxExp)) {
+                            if (RAPIDJSON_UNLIKELY(d == 0.0)) {
+                                // A zero significand stays zero for any exponent, however
+                                // large. Consume the remaining exponent digits and clamp
+                                // exp so that exp + expFrac below cannot overflow, instead
+                                // of rejecting the number as too big.
+                                while (RAPIDJSON_LIKELY(s.Peek() >= '0' && s.Peek() <= '9'))
+                                    s.Take();  // Consume the rest of exponent
+                                exp = maxExp;
+                                break;
+                            }
                             RAPIDJSON_PARSE_ERROR(kParseErrorNumberTooBig, startOffset);
+                        }
                     }
                 }
             }

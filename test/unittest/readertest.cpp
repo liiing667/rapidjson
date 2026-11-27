@@ -395,14 +395,22 @@ static void TestParseDouble() {
         "83723677529752585477247372368372368547354737253685475529752",
         6223372036854775808.0);
 
-#if 0
     // Test (length + exponent) overflow
     TEST_DOUBLE(fullPrecision, "0e+2147483647", 0.0);
     TEST_DOUBLE(fullPrecision, "0e-2147483648", 0.0);
     TEST_DOUBLE(fullPrecision, "1e-2147483648", 0.0);
     TEST_DOUBLE(fullPrecision, "0e+9223372036854775807", 0.0);
     TEST_DOUBLE(fullPrecision, "0e-9223372036854775808", 0.0);
-#endif
+    TEST_DOUBLE(fullPrecision, "0.0e+2147483647", 0.0);
+    TEST_DOUBLE(fullPrecision, "0.0e-2147483648", 0.0);
+
+    // Extreme negative exponent combined with a long fraction must not
+    // overflow the decimal exponent computation (signed int overflow UB);
+    // such values necessarily underflow to zero.
+    TEST_DOUBLE(fullPrecision, "0.11111111111111111000e-2147483629", 0.0);
+    TEST_DOUBLE(fullPrecision, "0.11111111111111111000e-2147483620", 0.0);
+    TEST_DOUBLE(fullPrecision, "1.0000000000000000000000000e-2147483630", 0.0);
+    TEST_DOUBLE(fullPrecision, "0.1e-2147483647", 0.0);
 
     if (fullPrecision)
     {
