@@ -342,6 +342,25 @@ public:
 
     \see StringRef, GenericValue::SetString
 */
+namespace internal {
+
+//! Shared, process-wide empty string with a stable address.
+/*! Empty strings are frequently used as object keys or as entries in an index
+    that is built once and consumed after the source document (or its in-situ
+    parse buffer) is gone.  Letting every empty value point into its own inline
+    storage, or into a reusable input buffer, means the address changes whenever
+    the value is copied, moved or parsed again.  Keeping a single immutable
+    buffer makes empty strings cheap to compare by identity and impossible to
+    leave dangling.
+*/
+template <typename CharType>
+inline const CharType* EmptyString() RAPIDJSON_NOEXCEPT {
+    static const CharType empty[1] = { CharType() };
+    return empty;
+}
+
+} // namespace internal
+
 template<typename CharType>
 struct GenericStringRef {
     typedef CharType Ch; //!< character type of the string
@@ -409,7 +428,7 @@ struct GenericStringRef {
      */
 #endif
     GenericStringRef(const CharType* str, SizeType len)
-        : s(RAPIDJSON_LIKELY(str) ? str : emptyString), length(len) { RAPIDJSON_ASSERT(str != 0 || len == 0u); }
+        : s(RAPIDJSON_LIKELY(str) ? str : internal::EmptyString<CharType>()), length(len) { RAPIDJSON_ASSERT(str != 0 || len == 0u); }
 
     GenericStringRef(const GenericStringRef& rhs) : s(rhs.s), length(rhs.length) {}
 
@@ -425,18 +444,12 @@ private:
         return internal::StrLen(str);
     }
 
-    /// Empty string - used when passing in a NULL pointer
-    static const Ch emptyString[];
-
     //! Disallow construction from non-const array
     template<SizeType N>
     GenericStringRef(CharType (&str)[N]) /* = delete */;
     //! Copy assignment operator not permitted - immutable type
     GenericStringRef& operator=(const GenericStringRef& rhs) /* = delete */;
 };
-
-template<typename CharType>
-const CharType GenericStringRef<CharType>::emptyString[] = { CharType() };
 
 //! Mark a character pointer as constant string
 /*! Mark a plain character pointer as a "string literal".  This function
@@ -725,9 +738,13 @@ public:
         RAPIDJSON_NOEXCEPT_ASSERT(type >= kNullType && type <= kNumberType);
         data_.f.flags = defaultFlags[type];
 
-        // Use ShortString to store empty string.
-        if (type == kStringType)
-            data_.ss.SetLength(0);
+        // Use the shared empty string, so an empty value has a stable
+        // address independent of the value's own storage.
+        if (type == kStringType) {
+            data_.f.flags = kConstStringFlag;
+            SetStringPointer(internal::EmptyString<Ch>());
+            data_.s.length = 0;
+        }
     }
 
     //! Explicit copy constructor (with allocator)
@@ -756,7 +773,16 @@ public:
             }
             break;
         case kStringType:
-            if (rhs.data_.f.flags == kConstStringFlag && !copyConstStrings) {
+            if (rhs.GetStringLength() == 0) {
+                // Empty strings have no payload to copy.  Always bind them to
+                // the shared empty string instead of retaining a pointer into
+                // the source (e.g. an in-situ buffer that is reused for the
+                // next document) or into the source value's inline storage.
+                data_.f.flags = kConstStringFlag;
+                SetStringPointer(internal::EmptyString<Ch>());
+                data_.s.length = 0;
+            }
+            else if (rhs.data_.f.flags == kConstStringFlag && !copyConstStrings) {
                 data_.f.flags = rhs.data_.f.flags;
                 data_  = *reinterpret_cast<const Data*>(&rhs.data_);
             }
@@ -1898,7 +1924,26 @@ public:
         \return The value itself for fluent API.
         \post IsString() == true && GetString() != s.s && strcmp(GetString(),s) == 0 && GetStringLength() == length
     */
-    GenericValue& SetString(StringRefType s, Allocator& allocator) { this->~GenericValue(); SetStringRaw(s, allocator); return *this; }
+    GenericValue& SetString(StringRefType s, Allocator& allocator) {
+        const Ch* const source = s;
+        if (IsString() && s.length > 0) {
+            // The source may point into this value's own string (for example
+            // when trimming or extracting a substring in place).  Destroying
+            // this value first would free the buffer that is still being read,
+            // so build the replacement first and only then take it over.
+            const uintptr_t begin = reinterpret_cast<uintptr_t>(GetString());
+            const uintptr_t end = begin + static_cast<uintptr_t>(GetStringLength()) * sizeof(Ch);
+            const uintptr_t pos = reinterpret_cast<uintptr_t>(source);
+            if (pos >= begin && pos <= end) {
+                GenericValue copy(source, s.length, allocator);
+                Swap(copy);
+                return *this;
+            }
+        }
+        this->~GenericValue();
+        SetStringRaw(s, allocator);
+        return *this;
+    }
 
 #if RAPIDJSON_HAS_STDSTRING
     //! Set this value as a string by copying from source string.
@@ -2440,6 +2485,15 @@ private:
 
     //! Initialize this value as copy string with initial data, without calling destructor.
     void SetStringRaw(StringRefType s, Allocator& allocator) {
+        if (s.length == 0) {
+            // No allocation is needed and a shared address avoids moving the
+            // empty string when this value is copied or the source buffer is
+            // recycled.
+            data_.f.flags = kConstStringFlag;
+            SetStringPointer(internal::EmptyString<Ch>());
+            data_.s.length = 0;
+            return;
+        }
         Ch* str = 0;
         if (ShortString::Usable(s.length)) {
             data_.f.flags = kShortStringFlag;
@@ -2837,6 +2891,12 @@ public:
     bool String(const Ch* str, SizeType length, bool copy) { 
         if (copy) 
             new (stack_.template Push<ValueType>()) ValueType(str, length, GetAllocator());
+        else if (length == 0)
+            // In-situ parsing keeps pointers into the caller's input buffer,
+            // which is typically reused for the next document in a batch.
+            // An empty string carries no payload, so point it at the shared
+            // empty string instead of at the recycled buffer.
+            new (stack_.template Push<ValueType>()) ValueType(internal::EmptyString<Ch>(), 0);
         else
             new (stack_.template Push<ValueType>()) ValueType(str, length);
         return true;

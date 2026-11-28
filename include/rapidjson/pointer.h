@@ -169,6 +169,54 @@ public:
         *this = rhs;
     }
 
+#if RAPIDJSON_HAS_CXX11_RVALUE_REFS
+    //! Move constructor.
+    /*! Takes over the token storage and the owned allocator of \c rhs, so the
+        token names keep their addresses and no allocator is copied.  This is
+        important when pointers are kept in a container that grows: a
+        reallocation moves (instead of copy-constructs) the elements, and an
+        index entry therefore keeps pointing at the same document tokens.
+    */
+    GenericPointer(GenericPointer&& rhs) RAPIDJSON_NOEXCEPT
+        : allocator_(rhs.allocator_), ownAllocator_(rhs.ownAllocator_), nameBuffer_(rhs.nameBuffer_),
+          tokens_(rhs.tokens_), tokenCount_(rhs.tokenCount_), parseErrorOffset_(rhs.parseErrorOffset_),
+          parseErrorCode_(rhs.parseErrorCode_) {
+        rhs.allocator_ = 0;
+        rhs.ownAllocator_ = 0;
+        rhs.nameBuffer_ = 0;
+        rhs.tokens_ = 0;
+        rhs.tokenCount_ = 0;
+        rhs.parseErrorOffset_ = 0;
+        rhs.parseErrorCode_ = kPointerParseErrorNone;
+    }
+
+    //! Move assignment operator.
+    GenericPointer& operator=(GenericPointer&& rhs) RAPIDJSON_NOEXCEPT {
+        if (this != &rhs) {
+            if (nameBuffer_)
+                Allocator::Free(tokens_);
+            RAPIDJSON_DELETE(ownAllocator_);
+
+            allocator_ = rhs.allocator_;
+            ownAllocator_ = rhs.ownAllocator_;
+            nameBuffer_ = rhs.nameBuffer_;
+            tokens_ = rhs.tokens_;
+            tokenCount_ = rhs.tokenCount_;
+            parseErrorOffset_ = rhs.parseErrorOffset_;
+            parseErrorCode_ = rhs.parseErrorCode_;
+
+            rhs.allocator_ = 0;
+            rhs.ownAllocator_ = 0;
+            rhs.nameBuffer_ = 0;
+            rhs.tokens_ = 0;
+            rhs.tokenCount_ = 0;
+            rhs.parseErrorOffset_ = 0;
+            rhs.parseErrorCode_ = kPointerParseErrorNone;
+        }
+        return *this;
+    }
+#endif
+
     //! Destructor.
     ~GenericPointer() {
         if (nameBuffer_)    // If user-supplied tokens constructor is used, nameBuffer_ is nullptr and tokens_ are not deallocated.
@@ -242,7 +290,13 @@ public:
         GenericPointer r;
         r.allocator_ = allocator;
         Ch *p = r.CopyFromRaw(*this, 1, token.length + 1);
-        std::memcpy(p, token.name, (token.length + 1) * sizeof(Ch));
+        if (token.length > 0) {
+            // Copy exactly the declared length; a user-supplied token need not
+            // have a null terminator after its last character.
+            RAPIDJSON_ASSERT(token.name != 0);
+            std::memcpy(p, token.name, token.length * sizeof(Ch));
+        }
+        p[token.length] = Ch(); // Null terminator
         r.tokens_[tokenCount_].name = p;
         r.tokens_[tokenCount_].length = token.length;
         r.tokens_[tokenCount_].index = token.index;
@@ -883,31 +937,34 @@ private:
             ownAllocator_ = allocator_ = RAPIDJSON_NEW(Allocator)();
 
         size_t nameBufferSize = rhs.tokenCount_; // null terminators for tokens
-        for (Token *t = rhs.tokens_; t != rhs.tokens_ + rhs.tokenCount_; ++t)
-            nameBufferSize += t->length;
+        for (size_t i = 0; i < rhs.tokenCount_; ++i)
+            nameBufferSize += rhs.tokens_[i].length;
 
         tokenCount_ = rhs.tokenCount_ + extraToken;
         tokens_ = static_cast<Token *>(allocator_->Malloc(tokenCount_ * sizeof(Token) + (nameBufferSize + extraNameBufferSize) * sizeof(Ch)));
         nameBuffer_ = reinterpret_cast<Ch *>(tokens_ + tokenCount_);
-        if (rhs.tokenCount_ > 0) {
-            std::memcpy(tokens_, rhs.tokens_, rhs.tokenCount_ * sizeof(Token));
-        }
-        if (nameBufferSize > 0) {
-            std::memcpy(nameBuffer_, rhs.nameBuffer_, nameBufferSize * sizeof(Ch));
-        }
 
-        // The names of each token point to a string in the nameBuffer_. The
-        // previous memcpy copied over string pointers into the rhs.nameBuffer_,
-        // but they should point to the strings in the new nameBuffer_.
+        // Copy the name of each token into the new name buffer instead of
+        // copying the whole source buffer and then rebasing the pointers.
+        // Besides being simpler, this also supports pointers constructed from
+        // user-supplied tokens: those have no owned nameBuffer_ (and the token
+        // names need not even be null-terminated or point into one allocation).
+        Ch* name = nameBuffer_;
         for (size_t i = 0; i < rhs.tokenCount_; ++i) {
-          // The offset between the string address and the name buffer should
-          // still be constant, so we can just get this offset and set each new
-          // token name according the new buffer start + the known offset.
-          std::ptrdiff_t name_offset = rhs.tokens_[i].name - rhs.nameBuffer_;
-          tokens_[i].name = nameBuffer_ + name_offset;
+            const Token& src = rhs.tokens_[i];
+            Token& dst = tokens_[i];
+            dst.length = src.length;
+            dst.index = src.index;
+            dst.name = name;
+            if (src.length > 0) {
+                RAPIDJSON_ASSERT(src.name != 0);
+                std::memcpy(name, src.name, src.length * sizeof(Ch));
+            }
+            name[src.length] = Ch(); // Null terminator
+            name += src.length + 1;
         }
 
-        return nameBuffer_ + nameBufferSize;
+        return name;
     }
 
     //! Check whether a character should be percent-encoded.

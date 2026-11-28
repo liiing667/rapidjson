@@ -19,6 +19,7 @@
 #include <sstream>
 #include <map>
 #include <algorithm>
+#include <vector>
 
 using namespace rapidjson;
 
@@ -1728,3 +1729,75 @@ TEST(Pointer, Issue1899) {
     q = q.Append("");
     EXPECT_TRUE(PointerType("/foo/1234/") == q);
 }
+
+TEST(Pointer, CopyOutlivesCustomAllocator) {
+    typedef GenericPointer<Value, MemoryPoolAllocator<> > PointerType;
+
+    PointerType copy;
+    {
+        MemoryPoolAllocator<> allocator;
+        PointerType original("/foo/0", &allocator);
+        ASSERT_TRUE(original.IsValid());
+        copy = original;
+        // The copy must own its allocator instead of borrowing the source's
+        // allocator, whose lifetime ended with the block above.
+        EXPECT_NE(&copy.GetAllocator(), &allocator);
+    }
+
+    Document document;
+    document.Parse("{\"foo\":[42]}");
+    Value* value = copy.Get(document);
+    ASSERT_TRUE(value != 0);
+    ASSERT_TRUE(value->IsUint());
+    EXPECT_EQ(42u, value->GetUint());
+}
+
+TEST(Pointer, AppendUserSuppliedTokens) {
+    static const Pointer::Token tokens[] = {
+        { "foo", 3, kPointerInvalidIndex }
+    };
+    Pointer p(tokens, 1);
+    Pointer q = p.Append("");
+
+    StringBuffer buffer;
+    q.Stringify(buffer);
+    EXPECT_STREQ("/foo/", buffer.GetString());
+
+    Document document;
+    document.Parse("{\"foo\":{\"\":7}}");
+    Value* value = q.Get(document);
+    ASSERT_TRUE(value != 0);
+    ASSERT_TRUE(value->IsUint());
+    EXPECT_EQ(7u, value->GetUint());
+}
+
+TEST(Pointer, AppendNonTerminatedToken) {
+    const char name[] = { 'f', 'o', 'o' }; // deliberately not null-terminated
+    Pointer::Token token = { name, 3, kPointerInvalidIndex };
+    Pointer p;
+    Pointer q = p.Append(token);
+
+    StringBuffer buffer;
+    q.Stringify(buffer);
+    EXPECT_STREQ("/foo", buffer.GetString());
+}
+
+#if RAPIDJSON_HAS_CXX11_RVALUE_REFS
+TEST(Pointer, MoveKeepsTokenStorage) {
+    std::vector<Pointer> pointers;
+    pointers.push_back(Pointer("/alpha/0"));
+    const Pointer::Token* tokens = pointers[0].GetTokens();
+    const char* name = tokens[0].name;
+
+    // Growing the container must not change the address of the indexed
+    // tokens; a later lookup is expected to keep referring to the same
+    // document/pointer entry.
+    pointers.push_back(Pointer("/beta"));
+    EXPECT_EQ(tokens, pointers[0].GetTokens());
+    EXPECT_EQ(name, pointers[0].GetTokens()[0].name);
+
+    StringBuffer buffer;
+    pointers[0].Stringify(buffer);
+    EXPECT_STREQ("/alpha/0", buffer.GetString());
+}
+#endif

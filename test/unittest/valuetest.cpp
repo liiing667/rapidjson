@@ -1865,6 +1865,70 @@ TEST(Value, SSOMemoryOverlapTest) {
     EXPECT_TRUE(strcmp(s.GetString(),"soval") == 0);
 }
 
+TEST(Value, EmptyStringsShareStableAddress) {
+    Document d;
+    Value a(kStringType);
+    Value b(kStringType);
+    ASSERT_TRUE(a.IsString());
+    ASSERT_TRUE(a.GetString() != 0);
+    EXPECT_EQ(0u, a.GetStringLength());
+    EXPECT_EQ(a.GetString(), b.GetString());
+
+    // Copying an empty string keeps the shared address instead of relocating
+    // the inline payload or aliasing the source.
+    Value copy(a, d.GetAllocator());
+    EXPECT_EQ(0u, copy.GetStringLength());
+    EXPECT_EQ(a.GetString(), copy.GetString());
+
+    // The NULL-with-zero-length form must behave like the empty string.
+    Value fromNull;
+    fromNull.SetString(static_cast<const char*>(0), 0u, d.GetAllocator());
+    EXPECT_TRUE(fromNull.GetString() != 0);
+    EXPECT_EQ(0u, fromNull.GetStringLength());
+    EXPECT_EQ(a.GetString(), fromNull.GetString());
+}
+
+TEST(Value, EmptyStringSurvivesInSituBufferReuse) {
+    char json[] = "[\"\",\"first\"]";
+    Document d;
+    d.ParseInsitu(json);
+    ASSERT_FALSE(d.HasParseError());
+    ASSERT_TRUE(d[0].IsString());
+    ASSERT_TRUE(d[0].GetString() != 0);
+    EXPECT_EQ(0u, d[0].GetStringLength());
+    EXPECT_STREQ("", d[0].GetString());
+    const char* empty = d[0].GetString();
+
+    // A batch parser reuses its input buffer for the next document.  The
+    // empty string must not keep pointing into the previous payload.
+    std::memset(json, 'Z', sizeof(json) - 1);
+    EXPECT_EQ(empty, d[0].GetString());
+    EXPECT_STREQ("", d[0].GetString());
+
+    Value copy(d[0], d.GetAllocator());
+    EXPECT_EQ(0u, copy.GetStringLength());
+    EXPECT_EQ(empty, copy.GetString());
+    EXPECT_STREQ("", copy.GetString());
+}
+
+TEST(Value, SetStringFromOwnBuffer) {
+    CrtAllocator allocator;
+    typedef GenericValue<UTF8<>, CrtAllocator> CrtValue;
+    // Long enough to live on the heap instead of in the inline short-string
+    // storage, so destroying the value before reading the source would free
+    // the buffer being copied.
+    CrtValue v("the quick brown fox jumps over the lazy dog", allocator);
+    ASSERT_TRUE(v.IsString());
+
+    v.SetString(v.GetString() + 4, 5u, allocator);
+    EXPECT_EQ(5u, v.GetStringLength());
+    EXPECT_STREQ("quick", v.GetString());
+
+    v.SetString(v.GetString(), v.GetStringLength(), allocator);
+    EXPECT_EQ(5u, v.GetStringLength());
+    EXPECT_STREQ("quick", v.GetString());
+}
+
 #ifdef __clang__
 RAPIDJSON_DIAG_POP
 #endif

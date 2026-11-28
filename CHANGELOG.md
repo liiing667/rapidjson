@@ -4,6 +4,16 @@ This project adheres to [Semantic Versioning](http://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+* `GenericPointer` copies, moves and `Append()` no longer borrow a temporary
+  allocator or assume user-supplied token names are null-terminated. Copies own
+  their token storage, and adding pointers to a growing container preserves the
+  token addresses instead of reallocating them.
+* Empty JSON strings now use a single shared, non-null storage. Copying an empty
+  value, recycling an in-situ parse buffer or re-reading a batch no longer
+  leaves the value pointing at the previous document. `SetString()` also
+  detects when the source aliases the value's own buffer.
+
 ## 1.1.0 - 2016-08-25
 
 ### Added
